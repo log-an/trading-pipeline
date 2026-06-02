@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Secrets
+.env
+*.key
+*.pem
+
+# Data (generated each run)
+data/snapshot_*.json
+data/current_universe.json
+briefings/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Keep these tracked
+!data/.gitkeep
+!briefings/.gitkeep
