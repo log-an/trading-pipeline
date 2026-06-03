@@ -104,7 +104,7 @@ def run_consumers(snapshot: dict, session: str = None) -> dict[str, str]:
     # Decide which to run
     if session:
         # Trading mode: run all, but ensure order (analyst before executor)
-        run_order = ["morning", "trading", "analyst", "executor"]
+        run_order = ["morning", "trading", "analyst", "executor", "performance"]
     else:
         # Briefing mode: skip trading consumers
         run_order = ["morning", "trading"]
@@ -129,9 +129,8 @@ def run_consumers(snapshot: dict, session: str = None) -> dict[str, str]:
             # Store output for downstream consumers
             outputs[name] = result
 
-            # Make analyst output available to executor via snapshot
-            if name == "analyst":
-                snapshot.setdefault("_consumer_outputs", {})["analyst"] = result
+            # Make consumer outputs available to downstream consumers
+            snapshot.setdefault("_consumer_outputs", {})[name] = result
 
             ts = snapshot["run_id"]
             path = config.BRIEFING_DIR / f"{name}_{ts}.md"

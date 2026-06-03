@@ -10,6 +10,7 @@ from datetime import datetime
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import config
 
 # Session context — set by ingest or cron
 SESSION = "close"  # "open", "midday", "close"
@@ -26,6 +27,10 @@ def generate(snapshot: dict) -> str:
         result = llm_analyze(system, prompt)
         raw = result["raw"]
         print(f"✓ ({len(raw)} chars)")
+
+        # Extract and save session notes for continuity
+        _save_session_notes(raw)
+
         return _format_output(raw, snapshot)
     except Exception as e:
         print(f"❌ {e}")
@@ -207,6 +212,14 @@ def _build_prompt(snapshot: dict, session: str) -> str:
         parts.append("- This is MARKET CLOSE. Consider closing positions, taking profits, cutting losses.")
     parts.append("")
 
+    # ── Prior Session Notes ──
+    prior = _load_prior_notes()
+    if prior:
+        parts.append("## Prior Session Notes (carried forward)")
+        parts.append("The analyst from the previous session left these notes. Consider them in your analysis.")
+        parts.append(prior)
+        parts.append("")
+
     parts.append("---")
     parts.append("Analyze the above data and produce your structured report.")
     parts.append("Be specific. Propose real trades or explain why you're sitting out.")
@@ -227,3 +240,42 @@ def _format_output(raw: str, snapshot: dict) -> str:
         f"*Autonomous analysis via DeepSeek. Next session: {'midday' if SESSION == 'open' else 'close' if SESSION == 'midday' else 'open (tomorrow)'}.*",
     ]
     return "\n".join(lines)
+
+
+def _save_session_notes(raw: str) -> None:
+    """Extract '## Session Notes' from LLM output and persist for next run."""
+    import re
+
+    # Find the Session Notes section — starts with ## Session Notes, ends at next ## or EOF
+    match = re.search(r'## Session Notes\s*\n(.*?)(?=\n## |\n---|\Z)', raw, re.DOTALL)
+    if not match:
+        return
+
+    notes = match.group(1).strip()
+    if not notes:
+        return
+
+    try:
+        note_path = config.DATA_DIR / "session_notes.json"
+        note_path.write_text(json.dumps({
+            "session": SESSION,
+            "timestamp": datetime.now().isoformat(),
+            "notes": notes,
+        }))
+    except Exception:
+        pass  # non-essential
+
+
+def _load_prior_notes() -> str | None:
+    """Load session notes from the previous run."""
+    try:
+        note_path = config.DATA_DIR / "session_notes.json"
+        if not note_path.exists():
+            return None
+        data = json.loads(note_path.read_text())
+        notes = data.get("notes", "").strip()
+        if not notes:
+            return None
+        return f"From {data.get('session', 'unknown')} session ({data.get('timestamp', '?')[:16]}):\n{notes}"
+    except Exception:
+        return None
