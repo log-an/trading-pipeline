@@ -100,10 +100,13 @@ SEED_UNIVERSE = list(dict.fromkeys(SEED_UNIVERSE))
 # Screener settings
 SCREENER_TOP_N = 15          # how many tickers to select
 SCREENER_MAX_PER_SECTOR = 3  # sector diversification cap
-SCREENER_WEIGHTS = {         # composite scoring weights
-    "momentum": 0.40,
-    "volume_surge": 0.35,
-    "range": 0.25,
+SCREENER_WEIGHTS = {         # composite scoring weights (sum = 1.0)
+    "momentum_1d": 0.13,
+    "momentum_5d": 0.13,
+    "momentum_20d": 0.08,
+    "volume_surge": 0.30,
+    "range": 0.21,
+    "relative_strength": 0.15,
 }
 
 # Sector classification for seed tickers (GICS-based, kept in-repo for speed).

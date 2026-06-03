@@ -1,17 +1,19 @@
 """Dynamic Universe Screener — scores ~90 candidates each session, selects top 15-20.
 
-Runs before markets source (PRIORITY=0). Uses a single Alpaca snapshot request
-to compute momentum, volume surge, and range scores for all candidates.
+Runs before markets source (PRIORITY=0). Uses Alpaca snapshots and historical
+bars to compute 1d/5d/20d momentum, volume surge, range, and relative strength
+vs SPY for all candidates.
 Enforces sector diversification and always-includes (SPY, QQQ, IWM + portfolio positions).
 """
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import defaultdict
 
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockSnapshotRequest
+from alpaca.data.requests import StockSnapshotRequest, StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
 import config
 
 PRIORITY = 0  # run first, before markets
@@ -55,6 +57,13 @@ def collect() -> dict:
             "errors": ["No snapshot data returned from Alpaca"],
         }
 
+    # ── 2b. Fetch historical bars for multi-timeframe momentum ──
+    try:
+        bars_data = _fetch_bars(candidates)
+    except Exception as e:
+        logger.warning("Bars fetch failed, falling back to 1d-only momentum: %s", e)
+        bars_data = {}
+
     # ── 3. Compute raw signals for each candidate ──
     raw_signals = {}
     for sym in candidates:
@@ -73,8 +82,27 @@ def collect() -> dict:
         volume_surge = daily.volume / prev_vol if daily.volume else 0
         range_pct = (daily.high - daily.low) / daily.close if daily.close > 0 else 0
 
+        # Multi-timeframe momentum from historical bars
+        bars_list = bars_data.get(sym, [])
+        if len(bars_list) >= 6:
+            momentum_5d = (daily.close - bars_list[-6].close) / bars_list[-6].close
+        elif len(bars_list) >= 2:
+            # Not enough for 5d — use oldest available
+            momentum_5d = (daily.close - bars_list[0].close) / bars_list[0].close
+        else:
+            momentum_5d = momentum  # fall back to 1d
+
+        if len(bars_list) >= 21:
+            momentum_20d = (daily.close - bars_list[-21].close) / bars_list[-21].close
+        elif len(bars_list) >= 2:
+            momentum_20d = (daily.close - bars_list[0].close) / bars_list[0].close
+        else:
+            momentum_20d = momentum  # fall back to 1d
+
         raw_signals[sym] = {
             "momentum": momentum,
+            "momentum_5d": momentum_5d,
+            "momentum_20d": momentum_20d,
             "volume_surge": volume_surge,
             "range": range_pct,
             "close": daily.close,
@@ -87,6 +115,36 @@ def collect() -> dict:
             "data": {"universe": list(always_include), "scores": {}, "drop_reasons": {"_all": "No valid snapshot data"}},
             "errors": errors,
         }
+
+    # ── 3b. Compute relative strength vs SPY ──
+    spy_bars = bars_data.get("SPY", [])
+    spy_snap = snapshots.get("SPY")
+    if spy_snap and spy_snap.daily_bar and spy_bars and "SPY" in raw_signals:
+        spy_close = spy_snap.daily_bar.close
+        spy_1d = raw_signals["SPY"]["momentum"]
+
+        if len(spy_bars) >= 6:
+            spy_5d = (spy_close - spy_bars[-6].close) / spy_bars[-6].close
+        else:
+            spy_5d = spy_1d
+
+        if len(spy_bars) >= 21:
+            spy_20d = (spy_close - spy_bars[-21].close) / spy_bars[-21].close
+        else:
+            spy_20d = spy_1d
+
+        for sym, sig in raw_signals.items():
+            if sym == "SPY":
+                sig["relative_strength"] = 0.0  # neutral vs itself
+            else:
+                rs_1d = sig["momentum"] - spy_1d
+                rs_5d = sig["momentum_5d"] - spy_5d
+                rs_20d = sig["momentum_20d"] - spy_20d
+                sig["relative_strength"] = (rs_1d + rs_5d + rs_20d) / 3.0
+    else:
+        # No SPY data — neutral relative strength for everyone
+        for sig in raw_signals.values():
+            sig["relative_strength"] = 0.0
 
     # ── 4. Convert to percentile scores (0-10) ──
     scored = _score_candidates(raw_signals, always_include)
@@ -146,14 +204,55 @@ def _fetch_snapshots(symbols: list[str]) -> dict:
     return all_snapshots
 
 
+def _fetch_bars(symbols: list[str], lookback_days: int = 30) -> dict:
+    """Fetch daily OHLCV bars for the last `lookback_days` calendar days.
+
+    Returns a dict of symbol -> list[Bar] (most recent last).
+    Tickers with no bars are omitted from the result.
+    """
+    dc = StockHistoricalDataClient(
+        api_key=config.APCA_API_KEY_ID,
+        secret_key=config.APCA_API_SECRET_KEY,
+    )
+    now = datetime.now()
+    start = now - timedelta(days=lookback_days)
+
+    all_bars = {}
+    for i in range(0, len(symbols), 50):
+        batch = symbols[i:i + 50]
+        req = StockBarsRequest(
+            symbol_or_symbols=batch,
+            timeframe=TimeFrame.Day,
+            start=start,
+            end=now,
+        )
+        result = dc.get_stock_bars(req)
+        # result is a BarSet — use .df property (MultiIndex DataFrame)
+        if hasattr(result, 'df') and result.df is not None and not result.df.empty:
+            df = result.df
+            for sym in df.index.get_level_values('symbol').unique():
+                sym_df = df.loc[sym]
+                # Convert DataFrame rows to Bar-like objects with .close attribute
+                bars = []
+                for _, row in sym_df.iterrows():
+                    bars.append(row)
+                if bars:
+                    all_bars[sym] = bars
+
+    return all_bars
+
+
 def _score_candidates(raw_signals: dict, always_include: set[str]) -> dict:
     """Convert raw signals to percentile scores (0-10), then compute weighted composite."""
     weights = config.SCREENER_WEIGHTS
 
     # Collect all values for each signal (for percentile calculation)
     momentum_vals = sorted(s["momentum"] for s in raw_signals.values())
+    mom5d_vals = sorted(s["momentum_5d"] for s in raw_signals.values())
+    mom20d_vals = sorted(s["momentum_20d"] for s in raw_signals.values())
     vol_vals = sorted(s["volume_surge"] for s in raw_signals.values())
     range_vals = sorted(s["range"] for s in raw_signals.values())
+    rs_vals = sorted(s["relative_strength"] for s in raw_signals.values())
 
     def percentile_rank(val: float, sorted_vals: list[float]) -> float:
         """Return percentile as 0-10 score."""
@@ -166,23 +265,40 @@ def _score_candidates(raw_signals: dict, always_include: set[str]) -> dict:
     scored = {}
     for sym, sig in raw_signals.items():
         m_score = percentile_rank(sig["momentum"], momentum_vals)
+        m5_score = percentile_rank(sig["momentum_5d"], mom5d_vals)
+        m20_score = percentile_rank(sig["momentum_20d"], mom20d_vals)
         v_score = percentile_rank(sig["volume_surge"], vol_vals)
         r_score = percentile_rank(sig["range"], range_vals)
 
+        # SPY gets neutral relative strength (50th percentile)
+        if sym == "SPY":
+            rs_score = 5.0
+        else:
+            rs_score = percentile_rank(sig["relative_strength"], rs_vals)
+
         composite = (
-            m_score * weights["momentum"]
+            m_score * weights["momentum_1d"]
+            + m5_score * weights["momentum_5d"]
+            + m20_score * weights["momentum_20d"]
             + v_score * weights["volume_surge"]
             + r_score * weights["range"]
+            + rs_score * weights["relative_strength"]
         )
 
         scored[sym] = {
             "momentum_score": m_score,
+            "momentum_5d_score": m5_score,
+            "momentum_20d_score": m20_score,
             "volume_score": v_score,
             "range_score": r_score,
+            "rs_score": rs_score,
             "composite": round(composite, 2),
             "momentum_raw": round(sig["momentum"] * 100, 2),
+            "momentum_5d_raw": round(sig["momentum_5d"] * 100, 2),
+            "momentum_20d_raw": round(sig["momentum_20d"] * 100, 2),
             "volume_surge_raw": round(sig["volume_surge"], 2),
             "range_raw": round(sig["range"] * 100, 2),
+            "rs_raw": round(sig["relative_strength"] * 100, 2),
             "close": sig["close"],
         }
 

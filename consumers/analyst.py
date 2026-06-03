@@ -88,6 +88,25 @@ If no trades: explain why you're sitting out.
 [Any observations to carry forward to the next session.]"""
 
 
+def _get_regime_guidance(regime: str) -> str:
+    """Return regime-specific trading guidance for the analyst prompt."""
+    guidance = {
+        "RISK_ON": (
+            "Momentum-driven market. Favor strong-trending tickers with volume confirmation. "
+            "Consider growth/tech sectors. Position sizing can be moderately aggressive."
+        ),
+        "RISK_OFF": (
+            "Defensive market. Favor quality names with low beta, strong balance sheets, and dividends. "
+            "Reduce position sizes. Prefer consumer staples, utilities, healthcare over growth/tech."
+        ),
+        "NEUTRAL": (
+            "Mixed signals. Maintain balanced approach. "
+            "Favor tickers with strong individual narratives over macro bets."
+        ),
+    }
+    return guidance.get(regime, guidance["NEUTRAL"])
+
+
 def _build_prompt(snapshot: dict, session: str) -> str:
     """Build a dense, information-rich prompt from the snapshot."""
     parts = []
@@ -211,6 +230,17 @@ def _build_prompt(snapshot: dict, session: str) -> str:
     elif session == "close":
         parts.append("- This is MARKET CLOSE. Consider closing positions, taking profits, cutting losses.")
     parts.append("")
+
+    # ── Market Regime ──
+    regime_src = snapshot.get("sources", {}).get("regime", {})
+    if regime_src.get("status") in ("ok", "partial") and regime_src.get("data"):
+        rd = regime_src["data"]
+        regime_label = rd.get("regime", "NEUTRAL")
+        regime_score = rd.get("score", 0.0)
+        parts.append(f"## Market Regime: {regime_label} (score: {regime_score:.3f})")
+        parts.append("")
+        parts.append(_get_regime_guidance(regime_label))
+        parts.append("")
 
     # ── Prior Session Notes ──
     prior = _load_prior_notes()
