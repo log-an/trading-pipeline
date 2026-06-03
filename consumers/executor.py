@@ -14,6 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import MarketOrderRequest, GetOrdersRequest
 from alpaca.trading.enums import OrderSide, OrderType, TimeInForce, QueryOrderStatus
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
 import config
 
 
@@ -22,6 +25,8 @@ MAX_TOTAL_EXPOSURE = 0.80
 MIN_CONFIDENCE = 4
 PDT_EQUITY_THRESHOLD = 25000  # accounts under this are subject to PDT rules
 PDT_DAY_TRADE_LIMIT = 3       # max day trades in 5-day rolling window
+CORRELATION_THRESHOLD = 0.80   # skip BUYs correlated above this with existing positions
+CORRELATION_LOOKBACK = 60      # trading days for correlation computation
 
 
 def generate(snapshot: dict) -> str:
@@ -49,8 +54,29 @@ def generate(snapshot: dict) -> str:
     # PDT check — block sells near the day trade limit
     pdt = _check_pdt()
 
+    # Correlation check — skip BUYs correlated above threshold with existing positions
+    existing_symbols = list(positions.keys())
+    correlated: dict[str, list[tuple[str, float]]] = {}
+    if existing_symbols:
+        for prop in buys:
+            sym = prop["symbol"]
+            if sym not in existing_symbols:
+                hits = _check_correlation(sym, existing_symbols)
+                if hits:
+                    correlated[sym] = hits
+
     results = []
     for prop in sells + buys + holds:
+        # Correlation guard — skip BUYs too correlated with existing positions
+        if prop["action"] == "BUY" and prop["symbol"] in correlated:
+            hits = correlated[prop["symbol"]]
+            detail = ", ".join(f"{s} (r={r:.2f})" for s, r in hits)
+            results.append({
+                "status": "skipped", "action": "BUY", "symbol": prop["symbol"],
+                "message": f"highly correlated with {detail}",
+            })
+            continue
+
         result = _execute_proposal(prop, cash, equity, positions, pdt)
         results.append(result)
         # Update cash if sell executed (optimistic: assume fill)
@@ -278,3 +304,66 @@ def _execute_proposal(prop: dict, cash: float, equity: float,
     except Exception as e:
         return {"status": "error", "action": action, "symbol": symbol,
                 "message": str(e)[:150]}
+
+
+def _pearson(x: list[float], y: list[float]) -> float | None:
+    """Compute Pearson correlation coefficient between two equal-length series."""
+    import math
+    n = len(x)
+    if n < 2 or len(y) != n:
+        return None
+    mean_x = sum(x) / n
+    mean_y = sum(y) / n
+    cov = sum((xi - mean_x) * (yi - mean_y) for xi, yi in zip(x, y))
+    std_x = math.sqrt(sum((xi - mean_x) ** 2 for xi in x))
+    std_y = math.sqrt(sum((yi - mean_y) ** 2 for yi in y))
+    if std_x == 0 or std_y == 0:
+        return None
+    return cov / (std_x * std_y)
+
+
+def _check_correlation(symbol: str, existing_symbols: list[str]) -> list[tuple[str, float]]:
+    """Check if `symbol` is too correlated with any existing position.
+
+    Returns list of (existing_symbol, correlation) tuples for positions
+    exceeding CORRELATION_THRESHOLD.
+    """
+    try:
+        all_symbols = existing_symbols + [symbol]
+        dc = StockHistoricalDataClient(
+            api_key=config.APCA_API_KEY_ID,
+            secret_key=config.APCA_API_SECRET_KEY,
+        )
+        bars_req = StockBarsRequest(
+            symbol_or_symbols=all_symbols,
+            timeframe=TimeFrame.Day,
+            limit=CORRELATION_LOOKBACK + 5,  # extra buffer for weekends/holidays
+        )
+        bars = dc.get_stock_bars(bars_req)
+
+        # Build close price series per symbol
+        closes: dict[str, list[float]] = {}
+        for sym in all_symbols:
+            if sym in bars:
+                closes[sym] = [b.close for b in bars[sym][-CORRELATION_LOOKBACK:]]
+            else:
+                closes[sym] = []
+
+        target_closes = closes.get(symbol, [])
+        if len(target_closes) < 10:
+            return []  # not enough history — skip check
+
+        hits = []
+        for esym in existing_symbols:
+            esym_closes = closes.get(esym, [])
+            # Align lengths: use the shorter of the two
+            min_len = min(len(target_closes), len(esym_closes))
+            if min_len < 10:
+                continue
+            r = _pearson(target_closes[-min_len:], esym_closes[-min_len:])
+            if r is not None and r > CORRELATION_THRESHOLD:
+                hits.append((esym, r))
+
+        return hits
+    except Exception:
+        return []  # API failure — let the trade through rather than blocking
