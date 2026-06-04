@@ -18,6 +18,10 @@ data/regime.json
 data/trade_log.jsonl
 briefings/
 
+# Runtime lock files
+.pipeline.lock
+.last_run.txt
+
 # IDE
 .vscode/
 .idea/

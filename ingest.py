@@ -8,9 +8,11 @@ Usage:
   python ingest.py --session close
 """
 
+import atexit
 import json
-import sys
 import os
+import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -181,7 +183,68 @@ def save_to_obsidian(outputs: dict[str, str], session: str = None) -> Path | Non
     return note_path
 
 
+def acquire_lock() -> bool:
+    """Acquire PID lock file to prevent concurrent pipeline runs.
+
+    Returns True if we hold the lock, exits the process if:
+    - Another pipeline is running (alive PID in lock)
+    - Last run was < 2 minutes ago (rapid-fire guard)
+    """
+    lock_file = config.PROJECT_ROOT / ".pipeline.lock"
+    last_run_file = config.PROJECT_ROOT / ".last_run.txt"
+
+    # --- Cooldown check: skip if last run was < 2 minutes ago ---
+    if last_run_file.exists():
+        try:
+            last_run = float(last_run_file.read_text().strip())
+            elapsed = time.time() - last_run
+            if elapsed < 120:
+                mins = int(elapsed // 60)
+                secs = int(elapsed % 60)
+                print(f"⏱️  Pipeline ran {mins}m{secs}s ago — skipping (min 2 min cooldown)")
+                sys.exit(0)
+        except (ValueError, OSError):
+            pass  # corrupt file, proceed
+
+    # --- PID lock check ---
+    if lock_file.exists():
+        try:
+            pid = int(lock_file.read_text().strip())
+            os.kill(pid, 0)  # signal 0 = check existence, no signal sent
+            print(f"🔒 Pipeline already running (PID {pid})")
+            return False
+        except (ValueError, OSError, ProcessLookupError):
+            # Stale lock — PID not alive or file unreadable
+            print("🧹 Removing stale lock file...")
+            try:
+                lock_file.unlink()
+            except OSError:
+                pass
+
+    # --- Acquire lock ---
+    lock_file.write_text(str(os.getpid()))
+
+    def _cleanup():
+        """Remove lock file on exit and record last-run timestamp."""
+        try:
+            lock_file.unlink()
+        except OSError:
+            pass
+        # Record run completion time for cooldown
+        try:
+            last_run_file.write_text(str(time.time()))
+        except OSError:
+            pass
+
+    atexit.register(_cleanup)
+    return True
+
+
 def main():
+    # --- Deduplication lock ---
+    if not acquire_lock():
+        sys.exit(0)
+
     # Parse --session flag
     session = None
     args = sys.argv[1:]
