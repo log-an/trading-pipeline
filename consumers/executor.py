@@ -67,12 +67,21 @@ def generate(snapshot: dict) -> str:
 
     results = []
     deferred_buys: list[dict] = []
+    submitted_symbols: set[tuple[str, str]] = set()
 
     # Process SELLs first — query live buying power after each execution
     for prop in sells:
+        key = ("SELL", prop["symbol"])
+        if key in submitted_symbols:
+            results.append({
+                "status": "skipped", "action": "SELL", "symbol": prop["symbol"],
+                "message": f"duplicate sell for {prop['symbol']} — already submitted this session",
+            })
+            continue
         result = _execute_proposal(prop, cash, equity, positions, pdt)
         results.append(result)
         if result["status"] == "executed":
+            submitted_symbols.add(key)
             # Query live Alpaca buying power — snapshot cash is stale
             live_bp = _get_live_buying_power()
             if live_bp is not None:
@@ -80,6 +89,14 @@ def generate(snapshot: dict) -> str:
 
     # Process BUYs with live buying power gate
     for prop in buys:
+        key = ("BUY", prop["symbol"])
+        if key in submitted_symbols:
+            results.append({
+                "status": "skipped", "action": "BUY", "symbol": prop["symbol"],
+                "message": f"duplicate buy for {prop['symbol']} — already submitted this session",
+            })
+            continue
+
         # Correlation guard
         if prop["symbol"] in correlated:
             hits = correlated[prop["symbol"]]
@@ -101,6 +118,8 @@ def generate(snapshot: dict) -> str:
 
         result = _execute_proposal(prop, cash, equity, positions, pdt)
         results.append(result)
+        if result["status"] == "executed":
+            submitted_symbols.add(key)
 
     # Process HOLDs
     for prop in holds:
