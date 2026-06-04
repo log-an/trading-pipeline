@@ -66,9 +66,22 @@ def generate(snapshot: dict) -> str:
                     correlated[sym] = hits
 
     results = []
-    for prop in sells + buys + holds:
-        # Correlation guard — skip BUYs too correlated with existing positions
-        if prop["action"] == "BUY" and prop["symbol"] in correlated:
+    deferred_buys: list[dict] = []
+
+    # Process SELLs first — query live buying power after each execution
+    for prop in sells:
+        result = _execute_proposal(prop, cash, equity, positions, pdt)
+        results.append(result)
+        if result["status"] == "executed":
+            # Query live Alpaca buying power — snapshot cash is stale
+            live_bp = _get_live_buying_power()
+            if live_bp is not None:
+                cash = live_bp
+
+    # Process BUYs with live buying power gate
+    for prop in buys:
+        # Correlation guard
+        if prop["symbol"] in correlated:
             hits = correlated[prop["symbol"]]
             detail = ", ".join(f"{s} (r={r:.2f})" for s, r in hits)
             results.append({
@@ -77,11 +90,28 @@ def generate(snapshot: dict) -> str:
             })
             continue
 
+        # Live buying power check — defer if insufficient
+        if prop["amount"] > cash:
+            deferred_buys.append(prop)
+            results.append({
+                "status": "skipped", "action": "BUY", "symbol": prop["symbol"],
+                "message": f"SELL submitted, BUY deferred — need ${prop['amount']:.0f}, buying power ${cash:.0f}",
+            })
+            continue
+
         result = _execute_proposal(prop, cash, equity, positions, pdt)
         results.append(result)
-        # Update cash if sell executed (optimistic: assume fill)
-        if result["status"] == "executed" and result["action"] == "SELL":
-            cash += prop["amount"]
+
+    # Process HOLDs
+    for prop in holds:
+        results.append({
+            "status": "skipped", "action": "HOLD", "symbol": prop["symbol"],
+            "message": "hold — no action",
+        })
+
+    # Write deferred buys to session notes for next session's analyst
+    if deferred_buys:
+        _write_deferred_buys(deferred_buys)
 
     # Format
     lines = ["# 📋 Execution Report", ""]
@@ -102,6 +132,9 @@ def generate(snapshot: dict) -> str:
         status = r["status"]
         emoji = "✅" if status == "executed" else "⏭️" if status == "skipped" else "❌"
         lines.append(f"{emoji} {r['action']} {r['symbol']} — {r['message']}")
+    if deferred_buys:
+        lines.append("")
+        lines.append(f"🔄 {len(deferred_buys)} BUY(s) deferred — will retry when buying power available")
     lines.append("")
     lines.append("---")
     lines.append(f"*Executed: {datetime.now().isoformat()[:19]}*")
@@ -304,6 +337,48 @@ def _execute_proposal(prop: dict, cash: float, equity: float,
     except Exception as e:
         return {"status": "error", "action": action, "symbol": symbol,
                 "message": str(e)[:150]}
+
+
+def _get_live_buying_power() -> float | None:
+    """Query Alpaca for real-time buying power. Returns None on failure."""
+    try:
+        tc = TradingClient(
+            api_key=config.APCA_API_KEY_ID,
+            secret_key=config.APCA_API_SECRET_KEY,
+            paper=True,
+        )
+        acct = tc.get_account()
+        bp = acct.buying_power
+        return float(bp) if bp else None
+    except Exception:
+        return None
+
+
+def _write_deferred_buys(deferred: list[dict]) -> None:
+    """Write deferred buys to session_notes.json, preserving existing keys."""
+    try:
+        import json
+        note_path = config.DATA_DIR / "session_notes.json"
+        existing = {}
+        if note_path.exists():
+            try:
+                existing = json.loads(note_path.read_text())
+            except Exception:
+                pass
+        # Strip non-serializable fields from proposal dicts
+        clean = []
+        for d in deferred:
+            clean.append({
+                "action": d.get("action"),
+                "symbol": d.get("symbol"),
+                "amount": d.get("amount"),
+                "confidence": d.get("confidence"),
+                "stop_loss_pct": d.get("stop_loss_pct"),
+            })
+        existing["deferred_buys"] = clean
+        note_path.write_text(json.dumps(existing, default=str))
+    except Exception:
+        pass  # non-essential
 
 
 def _pearson(x: list[float], y: list[float]) -> float | None:

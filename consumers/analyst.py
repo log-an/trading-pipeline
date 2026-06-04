@@ -297,15 +297,29 @@ def _save_session_notes(raw: str) -> None:
 
 
 def _load_prior_notes() -> str | None:
-    """Load session notes from the previous run."""
+    """Load session notes and deferred buys from the previous run."""
     try:
         note_path = config.DATA_DIR / "session_notes.json"
         if not note_path.exists():
             return None
         data = json.loads(note_path.read_text())
+
+        parts = []
+
         notes = data.get("notes", "").strip()
-        if not notes:
+        if notes:
+            parts.append(f"From {data.get('session', 'unknown')} session ({data.get('timestamp', '?')[:16]}):\n{notes}")
+
+        deferred = data.get("deferred_buys", [])
+        if deferred:
+            parts.append("")
+            parts.append("## 🔄 Deferred Buys (from prior session)")
+            parts.append("These BUYs were deferred because buying power was unavailable after SELLs. Consider them for this session.")
+            for db in deferred:
+                parts.append(f"- BUY {db['symbol']}: ${db['amount']:.2f} (confidence: {db.get('confidence', '?')}/10)")
+
+        if not parts:
             return None
-        return f"From {data.get('session', 'unknown')} session ({data.get('timestamp', '?')[:16]}):\n{notes}"
+        return "\n".join(parts)
     except Exception:
         return None
