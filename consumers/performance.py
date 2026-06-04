@@ -98,7 +98,23 @@ def _parse_trades(executor_output: str) -> list[dict]:
     Looks for lines like:
       ✅ BUY AAPL — $50.00 order submitted (id: abcd1234...)
       ✅ SELL NVDA — $75.00 order submitted (id: efgh5678...)
+
+    Uses the executor's *Executed: ...* footer timestamp for all trades
+    in this batch, falling back to datetime.now() if not found.
     """
+    # ── Extract executor timestamp from footer ──
+    ts_match = re.search(r'\*Executed:\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\*', executor_output)
+    if ts_match:
+        try:
+            exec_ts = datetime.fromisoformat(ts_match.group(1))
+        except ValueError:
+            exec_ts = datetime.now()
+    else:
+        exec_ts = datetime.now()
+
+    ts_str = exec_ts.isoformat()
+    date_str = exec_ts.date().isoformat()
+
     trades = []
     pattern = re.compile(
         r'✅\s+(BUY|SELL)\s+(\w+)\s+—\s+\$([\d,]+\.?\d*)\s+order submitted\s+\(id:\s+(\S+)\)',
@@ -110,8 +126,8 @@ def _parse_trades(executor_output: str) -> list[dict]:
             "symbol": match.group(2).upper(),
             "amount": float(match.group(3).replace(",", "")),
             "order_id": match.group(4),
-            "timestamp": datetime.now().isoformat(),
-            "date": date.today().isoformat(),
+            "timestamp": ts_str,
+            "date": date_str,
         })
     return trades
 
